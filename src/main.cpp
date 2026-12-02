@@ -1,35 +1,25 @@
 // =====================================================================
-//  Subrocket controller - WORK IN PROGRESS (not a working mission yet)
+//  Subrocket controller - Stage 1 bench build
 //
 //  Target: ESP32-S3 (Arduino framework / PlatformIO)
 //  Libraries: TaskScheduler, Adafruit BNO055, Adafruit Unified Sensor, ESP32Servo
 //
-//  STATUS
-//    - Syntax-checked on a PC with stub headers only. NOT yet built with the
-//      real libraries and NOT yet run on hardware.
-//    - Gains, mixer signs, ESC pulse range and axis mapping are starting
-//      values and must be verified on the bench (propeller removed).
+//  BENCH
+//    Depth pot      GPIO 4     0 .. DEPTH_POT_MAX_M (10 m)
+//    Distance pot   GPIO 5     0 .. DISTANCE_POT_MAX_M (80 m)
+//    Start button   GPIO 10    active high, pulldown
+//    Thruster ESC   GPIO 11    optional here; a stop pulse is still sent
+//    Fin servos     GPIO 12..15  attached and driven (90 deg +/- FIN_MAX_DEG)
+//    BNO055 I2C     leave GPIO 8/9 free
 //
-//  KNOWN ISSUES
-//    1. updateFins(): the servo write is a placeholder. Servos are not attached,
-//       so the fins do not move yet.
-//    2. readDepth(): the map() line collapses the value to ~0 (integer math and
-//       wrong input range). Depth always reads 0 until it is removed or replaced
-//       with the real sensor conversion.
-//    3. calcEstDistance(): placeholder with a fixed 1.5 m/s. Distance only grows,
-//       so state 5 (return to start zone) can never be reached without forcing it.
-//    4. updateState(), state 3 -> 4: uses an absolute heading (yaw >= 180). It must
-//       become "heading ramp finished and heading error small", relative to yaw0.
-//    5. updateState(), state 5: disarmThrusters() and safeZoneProtocol() run every
-//       20 ms, so "Mission Completed" repeats and delay(100) blocks the scheduler.
-//       The final actions must run once.
-//    6. readIMU() / readDepth() / calcEstDistance() print at 5-50 Hz and flood
-//       the serial port. Move them to one slow debug task.
-//    7. No failsafe yet: no IMU timeout, depth limit or mission timeout. No
-//       check that bno.begin() succeeded.
-//    8. safeZoneProtocol() contains delay(100).
+//    Start with the distance pot at 0. The state machine only moves forward,
+//    so a pot that is already past 60 m skips the early states in a few loops.
+//    Telemetry is one 5 Hz line. Gains, mixer signs and axis mapping are
+//    starting values — verify with the propeller removed.
 //
-//  Pitch/roll axis assignment of the BNO055 depends on how the board is mounted.
+//  STILL OPEN
+//    No IMU timeout, depth limit, mission timeout, or bno.begin() check.
+//    Pitch/roll axis assignment depends on how the BNO055 is mounted.
 // =====================================================================
 
 #include <Arduino.h>
@@ -43,8 +33,9 @@
 
 Adafruit_BNO055 bno = Adafruit_BNO055(55);
 
-int depthPin = 4; // Analog pin for depth sensor (potentiometer)
-int initButton = 10; // Digital pin for initialization button
+int depthPin = 4;     // Analog pin for the depth potentiometer
+int distancePin = 5;  // Analog pin for the distance potentiometer
+int initButton = 10;  // Digital pin for initialization button
 
 int ThtrusterPin = 11; // Digital pin for thruster control (PWM)
 int finServoPin1 = 12; // Digital pin for fin servo control (PWM)
@@ -54,43 +45,74 @@ int finServoPin4 = 15; // Digital pin for fourth fin servo control (PWM)
 
 bool  isInitialized = false;
 float pitch, roll, yaw;
+
+float pitchRate, rollRate, yawRate;   // deg/s, same sign convention as the angles
+
+// +1 or -1. Verify by hand: nose UP must print positive pitch.
+const float PITCH_SIGN      = 1.0f;
+// Verify by hand: each rate must have the same sign as the change of its angle in telemetry.
+const float PITCH_RATE_SIGN = 1.0f;
+const float YAW_RATE_SIGN   = -1.0f;  // heading increases clockwise, gyro Z is counter-clockwise, so this is likely -1
+const float ROLL_RATE_SIGN  = 1.0f;
+
 float depth;
 
-float cruiseSpeed = 0.0f;
 float lastDistance = 0.0;
 int   missionState = 0;
+bool  missionFinished = false;
 
 //////////////// PID / FIN CONTROL (NEW) ////////////////
 // Generic PID: input = error (target - measured) and dt in seconds, output = correction.
 struct PID {
   float kp, ki, kd;
-  float iLimit;     // max |integral|
-  float outLimit;   // max |output|
-  float integral = 0.0f;
-  float prevErr  = 0.0f;
-  bool  first    = true;
+  float iLimit, outLimit;
+  float integral = 0.0f, prevErr = 0.0f;
+  bool  first = true;
+  float lastP = 0.0f, lastI = 0.0f, lastD = 0.0f;
 
   PID(float p, float i, float d, float il, float ol)
     : kp(p), ki(i), kd(d), iLimit(il), outLimit(ol) {}
 
-  void reset() { integral = 0.0f; prevErr = 0.0f; first = true; }
+  void reset() {
+    integral = 0.0f; prevErr = 0.0f; first = true;
+    lastP = 0.0f; lastI = 0.0f; lastD = 0.0f;
+  }
 
-  float update(float err, float dt) {
-    integral += err * dt;
-    if (integral >  iLimit) integral =  iLimit;   // anti-windup
-    if (integral < -iLimit) integral = -iLimit;
+  // D from the error difference (used by the depth loop, which has no rate source)
+  float update(float err, float dt)                 { return run(err, dt, false, 0.0f); }
+  // D from a measured rate [unit/s] of the controlled variable: D = -kd * rate
+  float update(float err, float dt, float measRate) { return run(err, dt, true, measRate); }
 
-    float d = first ? 0.0f : (err - prevErr) / dt;
-    first = false;
-    prevErr = err;
+private:
+  float run(float err, float dt, bool useRate, float rate) {
+    // Bad input: clear the state so it recovers cleanly, command zero
+    if (isnan(err) || isinf(err) || (useRate && (isnan(rate) || isinf(rate)))) {
+      reset();
+      return 0.0f;
+    }
 
-    float out = kp * err + ki * integral + kd * d;
+    bool dtBad = (dt <= 0.0f || dt > 0.25f);
+    if (dtBad || first) {
+      first = false;
+      prevErr = err;
+      lastD = useRate ? -kd * rate : 0.0f;   // a measured rate doesn't depend on dt
+    } else {
+      integral += err * dt;
+      if (integral >  iLimit) integral =  iLimit;
+      if (integral < -iLimit) integral = -iLimit;
+      lastD = useRate ? -kd * rate : kd * (err - prevErr) / dt;
+      prevErr = err;
+    }
+
+    lastP = kp * err;
+    lastI = ki * integral;
+
+    float out = lastP + lastI + lastD;
     if (out >  outLimit) out =  outLimit;
     if (out < -outLimit) out = -outLimit;
     return out;
   }
 };
-
 // Angle helpers
 static float wrap180(float a) {            // -> (-180, 180]
   a = fmodf(a + 180.0f, 360.0f);
@@ -104,10 +126,15 @@ static float wrap360(float a) {            // -> [0, 360)
 }
 
 // Targets / limits
+const float DEPTH_POT_MAX_M  = 10.0f;  // depth potentiometer full scale
+const float DISTANCE_POT_MAX_M = 80.0f; // distance potentiometer full scale (must pass 60 m)
+const float POT_EMA_ALPHA    = 0.3f;   // pot filter; 1.0 disables it
 const float DEPTH_START_M    = 2.0f;    // depth target during the first 10 m (state 1). ASSUMPTION: dive to 2 m right away
 const float DEPTH_CRUISE_M   = 2.0f;    // depth target for the 50 m run, the turn and the return (states 2, 3, 4)
 const float PITCH_LIMIT_DEG  = 20.0f;   // max pitch the depth loop may ask for
 const float TURN_RATE_DEG_S  = 30.0f;   // heading setpoint ramp speed in state 3
+const float TURN_DONE_ERR_DEG = 8.0f;   // heading error that counts as "turn finished"
+const uint32_t TURN_DONE_HOLD_MS = 500; // that error must hold this long
 const float FIN_CENTER_DEG   = 90.0f;   // servo neutral
 const float FIN_MAX_DEG      = 30.0f;   // max deflection each way from neutral
 
@@ -121,6 +148,7 @@ float yaw0 = 0.0f;          // outbound heading, captured when the mission start
 bool  yaw0Set = false;
 float turnRampDeg = 0.0f;   // 0 -> 180 during state 3
 float headingSP = 0.0f;     // absolute heading setpoint [deg]
+float depthSP = 0.0f;       // depth setpoint for the current state [m]
 float pitchSP = 0.0f;       // pitch setpoint from the depth loop [deg]
 
 float pitchCmd = 0.0f, yawCmd = 0.0f, rollCmd = 0.0f;   // normalized -1..1
@@ -181,11 +209,28 @@ void updateThrusters();
 void updateFins();
 
 void updateState();
+void printTelemetry();
 
 
 //void checkHealth();
 
 void safeZoneProtocol();
+
+// First sample is taken raw. POT_EMA_ALPHA >= 1 disables the filter.
+static float filterPot(float sample, float filtered, bool &primed) {
+  if (!primed || POT_EMA_ALPHA >= 1.0f) {
+    primed = true;
+    return sample;
+  }
+  return filtered + POT_EMA_ALPHA * (sample - filtered);
+}
+
+static float readPotMeters(int pin, float fullScale) {
+  float meters = (analogRead(pin) / 4095.0f) * fullScale;
+  if (meters < 0.0f) meters = 0.0f;
+  if (meters > fullScale) meters = fullScale;
+  return meters;
+}
 
 Scheduler scheduler;
 
@@ -202,6 +247,7 @@ Task taskDisarmThrusters(100, TASK_ONCE, &disarmThrusters);
 Task taskCalcPID(20, TASK_FOREVER, &calculatePID);
 Task taskUpdateFins(20, TASK_FOREVER, &updateFins);
 Task taskUpdateThrusters(20, TASK_FOREVER, &updateThrusters);
+Task taskTelemetry(200, TASK_FOREVER, &printTelemetry);
 
 //Task taskHealthCheck(200, TASK_FOREVER, &checkHealth);
 
@@ -223,22 +269,26 @@ void setup() {
   scheduler.addTask(taskCalcPID);
   scheduler.addTask(taskUpdateThrusters);
   scheduler.addTask(taskUpdateFins);
+  scheduler.addTask(taskTelemetry);
   //scheduler.addTask(taskHealthCheck);
 
   taskReadIMU.enable();
   taskReadDepth.enable();
+  taskUpdateDistance.enable();
   taskUpdateState.enable();
   //taskFilter.enable();
   //taskControl.enable();
   taskCalcPID.enable();
   taskUpdateFins.enable();
   taskUpdateThrusters.enable();
+  taskTelemetry.enable();
   //taskHealthCheck.enable();
 
   bno.begin();
   bno.setExtCrystalUse(true);
 
   pinMode(depthPin, INPUT);
+  pinMode(distancePin, INPUT);
   pinMode(initButton, INPUT_PULLDOWN);
 
   Serial.begin(115200);
@@ -259,35 +309,25 @@ void loop() {
 
 
 void readIMU(){
-  sensors_event_t event; 
+  sensors_event_t event;
   bno.getEvent(&event);
 
-  yaw   = event.orientation.x; // 0 - 360 derece
-  roll  = event.orientation.y; // -90 / +90
-  pitch = event.orientation.z; // -180 / +180
-  Serial.print("Pitch: "); Serial.print(pitch);
-  Serial.print(" Roll: "); Serial.print(roll);
-  Serial.print(" Yaw: "); Serial.println(yaw);
+  yaw   = event.orientation.x;
+  roll  = event.orientation.y;
+  pitch = PITCH_SIGN * event.orientation.z;
+
+  imu::Vector<3> g = bno.getVector(Adafruit_BNO055::VECTOR_GYROSCOPE);  // rad/s
+  pitchRate = PITCH_RATE_SIGN * g.x() * RAD_TO_DEG;
+  rollRate  = ROLL_RATE_SIGN  * g.y() * RAD_TO_DEG;
+  yawRate   = YAW_RATE_SIGN   * g.z() * RAD_TO_DEG;
 }
 void readDepth(){
-  // Placeholder for depth reading code
-  // After deciding on the depth sensor, implement the reading logic here
-  // Simulate depth reading
-  depth = (analogRead(depthPin) / 4095.0f) * 10.0f;
-  depth = map(depth, 0, 1023, 0, 10); // Replace with actual depth reading logic
-  Serial.print("Depth: "); Serial.println(depth);
+  static bool primed = false;
+  depth = filterPot(readPotMeters(depthPin, DEPTH_POT_MAX_M), depth, primed);
 }
 void calcEstDistance(){
-  float currentDistance = lastDistance; // Placeholder for current distance calculation
-  // Placeholder for distance calculation code
-  // Implement the logic to calculate distance based on sensor readings
-  // Simulate distance calculation
-
-  //ADD TURNING BACK LOGIC AND MINUS DISTANCE WHEN TURNING BACK !!!!!!!!!!!
-  cruiseSpeed = 1.5f; // Replace with actual distance calculation logic
-  lastDistance = currentDistance + cruiseSpeed * 0.1f; // Update last distance based on cruise speed and time interval
-  Serial.print("Cruise Speed: "); Serial.println(cruiseSpeed);
-  Serial.print("Estimated Distance: "); Serial.println(lastDistance);
+  static bool primed = false;
+  lastDistance = filterPot(readPotMeters(distancePin, DISTANCE_POT_MAX_M), lastDistance, primed);
 }
 
 void updateState(){
@@ -305,16 +345,26 @@ void updateState(){
     missionState = 3;
     Serial.println("State: 3");
   }
-  else if(missionState == 3 && yaw >= 180.0f){
-    // make sure it is a 180 degree turn, you can add a tolerance if needed
-    missionState = 4;
-    Serial.println("State: 4");
+  else if(missionState == 3){
+    // Ramp finished and the IMU is holding yaw0+180, not an absolute heading test.
+    static uint32_t turnHoldStart = 0;
+    float headingErr = fabsf(wrap180(headingSP - yaw));
+    bool aligned = (turnRampDeg >= 180.0f) && (headingErr < TURN_DONE_ERR_DEG);
+    if (!aligned) {
+      turnHoldStart = 0;
+    } else if (turnHoldStart == 0) {
+      turnHoldStart = millis();
+    } else if (millis() - turnHoldStart >= TURN_DONE_HOLD_MS) {
+      missionState = 4;
+      Serial.println("State: 4");
+    }
   }
   else if(missionState == 4 && lastDistance <= 10){
     missionState = 5;
     Serial.println("State: 5");
   }
-  else if(missionState == 5){
+  else if(missionState == 5 && !missionFinished){
+    missionFinished = true;
     disarmThrusters();
     safeZoneProtocol();
     Serial.println("Mission Completed");
@@ -377,8 +427,6 @@ void safeZoneProtocol(){
   //taskControl.enable();
 
   //taskHealthCheck.enable();
-
-  delay(100);
 }
 
 void updateThrusters(){
@@ -386,7 +434,7 @@ void updateThrusters(){
   uint32_t now = millis();
   float dt = (now - lastMs) / 1000.0f;
   lastMs = now;
-  if (dt <= 0.0f || dt > 0.25f) dt = 0.02f;
+  if (dt <= 0.0f || dt > 0.25f) dt = 0.0f;   // hold thrust across a stalled gap
 
   // Finish arming (non-blocking)
   if (thrusterArming && (now - armStartMs >= ESC_ARM_MS)) {
@@ -433,7 +481,7 @@ void calculatePID(){
   uint32_t now = millis();
   float dt = (now - lastMs) / 1000.0f;
   lastMs = now;
-  if (dt <= 0.0f || dt > 0.25f) dt = 0.02f;   // first call or a big gap -> use the nominal period
+  if (dt <= 0.0f || dt > 0.25f) dt = 0.0f;   // PID::update treats this as a first sample
 
   bool active = (missionState >= 1 && missionState <= 4);
 
@@ -455,9 +503,9 @@ void calculatePID(){
 
   // --- Depth -> pitch -> pitch command ---
   // TODO: if the vehicle goes the wrong way, flip the sign of the gains (depends on how pitch/fins are mounted)
-  float depthSP = (missionState == 1) ? DEPTH_START_M : DEPTH_CRUISE_M;   // setpoint per state
-  pitchSP  = pidDepth.update(depthSP - depth, dt);          // depth error [m] -> pitch setpoint [deg]
-  pitchCmd = pidPitch.update(pitchSP - pitch, dt);          // pitch error [deg] -> command (-1..1)
+  depthSP  = (missionState == 1) ? DEPTH_START_M : DEPTH_CRUISE_M;   // setpoint per state
+  pitchSP  = pidDepth.update(depth - depthSP, dt);          // depth error [m] -> pitch setpoint [deg]
+  pitchCmd = pidPitch.update(pitchSP - pitch, dt, pitchRate);         // pitch error [deg] -> command (-1..1)
 
   // --- Heading ---
   // States 1,2: hold yaw0.  State 3: ramp the setpoint by 180 deg.  State 4: hold yaw0 + 180.
@@ -466,10 +514,10 @@ void calculatePID(){
     if (turnRampDeg > 180.0f) turnRampDeg = 180.0f;
   }
   headingSP = wrap360(yaw0 + turnRampDeg);
-  yawCmd = pidHeading.update(wrap180(headingSP - yaw), dt); // shortest-way heading error [deg] -> command
+  yawCmd   = pidHeading.update(wrap180(headingSP - yaw), dt, yawRate); // shortest-way heading error [deg] -> command
 
   // --- Roll hold (target 0 deg) ---
-  rollCmd = pidRoll.update(0.0f - roll, dt);
+  rollCmd  = pidRoll.update(0.0f - roll, dt, rollRate);
 }
 
 // Attach the four fin servos and centre them. Called once in setup(), after
@@ -508,6 +556,48 @@ void updateFins(){
       lastWritten[i] = a;
     }
   }
+}
+
+// One slow line so the 20 ms control tasks stay free of serial.
+void printTelemetry(){
+  Serial.print("st="); Serial.print(missionState);
+  Serial.print(" dist="); Serial.print(lastDistance, 1);
+  Serial.print(" depth="); Serial.print(depth, 2);
+  Serial.print("/"); Serial.print(depthSP, 1);
+  Serial.print(" pitch="); Serial.print(pitch, 1);
+  Serial.print("/"); Serial.print(pitchSP, 1);
+  Serial.print(" yaw="); Serial.print(yaw, 1);
+  Serial.print(" yaw0="); Serial.print(yaw0, 1);
+  Serial.print(" hSP="); Serial.print(headingSP, 1);
+  Serial.print(" roll="); Serial.print(roll, 1);
+  Serial.print(" rate="); Serial.print(pitchRate, 1); Serial.print(",");
+  Serial.print(yawRate, 1); Serial.print(","); Serial.print(rollRate, 1);
+  Serial.print(" cmd=");
+  Serial.print(pitchCmd, 2); Serial.print(",");
+  Serial.print(yawCmd, 2); Serial.print(",");
+  Serial.print(rollCmd, 2);
+  Serial.print(" fins=");
+  for (int i = 0; i < 4; i++) {
+    Serial.print((int)(finAngle[i] + 0.5f));
+    if (i < 3) Serial.print(",");
+  }
+  Serial.print(" thr="); Serial.print(thrustApplied, 2);
+  Serial.print(" DP=");
+  Serial.print(pidDepth.lastP, 2); Serial.print(",");
+  Serial.print(pidDepth.lastI, 2); Serial.print(",");
+  Serial.print(pidDepth.lastD, 2);
+  Serial.print(" PP=");
+  Serial.print(pidPitch.lastP, 2); Serial.print(",");
+  Serial.print(pidPitch.lastI, 2); Serial.print(",");
+  Serial.print(pidPitch.lastD, 2);
+  Serial.print(" HP=");
+  Serial.print(pidHeading.lastP, 2); Serial.print(",");
+  Serial.print(pidHeading.lastI, 2); Serial.print(",");
+  Serial.print(pidHeading.lastD, 2);
+  Serial.print(" RP=");
+  Serial.print(pidRoll.lastP, 2); Serial.print(",");
+  Serial.print(pidRoll.lastI, 2); Serial.print(",");
+  Serial.println(pidRoll.lastD, 2);
 }
 //////////////// END NEW ////////////////
 
